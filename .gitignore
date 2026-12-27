@@ -1,0 +1,18 @@
+# Dependencies & build
+node_modules/
+web/node_modules/
+web/dist/
+.venv/
+__pycache__/
+*.pyc
+
+# Raw source PDF & large QC intermediate artifacts (keep extracted production assets only)
+data-pipeline/raw_pdf/
+data-pipeline/tmp/
+data-pipeline/qc_sheets/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
