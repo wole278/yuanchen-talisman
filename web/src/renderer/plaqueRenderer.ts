@@ -454,12 +454,281 @@ export async function buildFrontFactoryCanvases(jiazi: JiaziRecord): Promise<{
 }
 
 // ==============================================================================
-// Real-Time 3D PBR Plaque Renderer (5 Jade Colors + Authentic Lightning Wood)
+// Exact 3x3 Homography Solver (Gaussian Elimination) for Photorealistic Blanks
+// ==============================================================================
+function solveHomography3x3(
+  srcPts: [number, number][],
+  dstPts: [number, number][]
+): Float64Array {
+  // Maps output photo (x, y) -> canonical panel (u, v)
+  const A: number[][] = [];
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = srcPts[i];
+    const [x, y] = dstPts[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y, u]);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y, v]);
+  }
+  const n = 8;
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(A[r][col]) > Math.abs(A[pivot][col])) pivot = r;
+    }
+    [A[col], A[pivot]] = [A[pivot], A[col]];
+    const diag = A[col][col];
+    for (let c = col; c <= n; c++) A[col][c] /= diag;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = A[r][col];
+      for (let c = col; c <= n; c++) A[r][c] -= factor * A[col][c];
+    }
+  }
+  const h = new Float64Array(9);
+  for (let i = 0; i < 8; i++) h[i] = A[i][8];
+  h[8] = 1.0;
+  return h;
+}
+
+function sampleBilinear(arr: Float32Array, w: number, h: number, x: number, y: number): number {
+  if (x < 0 || y < 0 || x >= w - 1 || y >= h - 1) return 0;
+  const x0 = x | 0;
+  const y0 = y | 0;
+  const fx = x - x0;
+  const fy = y - y0;
+  const i00 = y0 * w + x0;
+  const v00 = arr[i00];
+  const v10 = arr[i00 + 1];
+  const v01 = arr[i00 + w];
+  const v11 = arr[i00 + w + 1];
+  return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+}
+
+const STUDIO_QUADS: Record<'black_family' | 'duck_family', Record<PlaqueSide, [number, number][]>> = {
+  black_family: {
+    front: [[270, 384], [592, 384], [592, 956], [270, 956]],
+    back: [[262, 355], [596, 355], [596, 945], [262, 945]],
+  },
+  duck_family: {
+    front: [[296, 336], [636, 366], [552, 980], [205, 944]],
+    back: [[298, 338], [636, 368], [550, 976], [206, 940]],
+  },
+};
+
+async function renderPhotorealisticStudioPlaque(
+  targetCanvas: HTMLCanvasElement,
+  opts: RenderOptions
+): Promise<void> {
+  const SW = 864;
+  const SH = 1152;
+  targetCanvas.width = SW;
+  targetCanvas.height = SH;
+  const ctx = targetCanvas.getContext('2d')!;
+
+  const matKey = opts.medium === 'lightning_wood' ? 'lightning_wood' : opts.jadeMaterialId;
+  const family = matKey === 'black_jade' || matKey === 'lightning_wood' ? 'black_family' : 'duck_family';
+  const blankImg = await loadImage(`assets/blanks/${matKey}_${opts.side}.jpg`);
+  ctx.drawImage(blankImg, 0, 0, SW, SH);
+
+  const imgData = ctx.getImageData(0, 0, SW, SH);
+  const px = imgData.data;
+
+  const quadDst = STUDIO_QUADS[family][opts.side];
+  // Compute tight bounding box of inner panel in output image to skip outer background pixels (3x faster!)
+  const minX = Math.max(2, Math.floor(Math.min(...quadDst.map((p) => p[0]))) - 4);
+  const maxX = Math.min(SW - 3, Math.ceil(Math.max(...quadDst.map((p) => p[0]))) + 4);
+  const minY = Math.max(2, Math.floor(Math.min(...quadDst.map((p) => p[1]))) - 4);
+  const maxY = Math.min(SH - 3, Math.ceil(Math.max(...quadDst.map((p) => p[1]))) + 4);
+
+  if (opts.side === 'front') {
+    const PW = 640;
+    const PH = 1152;
+    const Hinv = solveHomography3x3([[0, 0], [PW - 1, 0], [PW - 1, PH - 1], [0, PH - 1]], quadDst);
+
+    // Prepare smooth 3D bas-relief heightmap of exact 1:1 talisman (~3mm tight even margin)
+    const tImg = await loadImage(opts.jiazi.talismanPath);
+    const tCan = document.createElement('canvas');
+    tCan.width = PW;
+    tCan.height = PH;
+    const tCtx = tCan.getContext('2d')!;
+    const padX = Math.round(PW * 0.062);
+    const padY = Math.round(PH * 0.038);
+    tCtx.drawImage(tImg, padX, padY, PW - 2 * padX, PH - 2 * padY);
+    const td = tCtx.getImageData(0, 0, PW, PH).data;
+    const rawA = new Float32Array(PW * PH);
+    for (let i = 0; i < PW * PH; i++) rawA[i] = td[i * 4 + 3] / 255.0;
+    const smoothH = fastBlur(rawA, PW, PH, 3, 3);
+    for (let i = 0; i < PW * PH; i++) {
+      smoothH[i] = Math.min(1.0, Math.pow(smoothH[i], 0.72));
+    }
+
+    // Warp heightmap into output photo space (only inside bounding box)
+    const hmWarped = new Float32Array(SW * SH);
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const denom = Hinv[6] * x + Hinv[7] * y + Hinv[8];
+        const u = (Hinv[0] * x + Hinv[1] * y + Hinv[2]) / denom;
+        const v = (Hinv[3] * x + Hinv[4] * y + Hinv[5]) / denom;
+        if (u >= 0 && u <= PW - 1 && v >= 0 && v <= PH - 1) {
+          const ed = Math.min(Math.min(u, PW - 1 - u), Math.min(v, PH - 1 - v));
+          const pa = Math.max(0, Math.min(1, (ed - 4) / 14));
+          hmWarped[y * SW + x] = sampleBilinear(smoothH, PW, PH, u, v) * pa;
+        }
+      }
+    }
+
+    // Studio-matched directional raking light & physical bas-relief shading
+    const isBlack = matKey === 'black_jade';
+    const isWood = matKey === 'lightning_wood';
+    const rStr = isWood ? 5.6 : isBlack ? 5.2 : 4.8;
+    const Lx = family === 'black_family' ? -0.68 : -0.62;
+    const Ly = family === 'black_family' ? -0.45 : -0.58;
+    const Lz = family === 'black_family' ? 0.58 : 0.53;
+    const hLen = Math.hypot(Lx, Ly, Lz + 1);
+    const Hx = Lx / hLen, Hy = Ly / hLen, Hz = (Lz + 1) / hLen;
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const idx = y * SW + x;
+        const hVal = hmWarped[idx];
+        const hSh = hmWarped[Math.max(0, y - 3) * SW + Math.max(0, x - 3)];
+        const castShadow = Math.max(0, hSh - hVal);
+        if (hVal < 0.005 && castShadow < 0.005) continue;
+
+        const gx = (hmWarped[idx + 1] - hmWarped[idx - 1]) * 0.5;
+        const gy = (hmWarped[idx + SW] - hmWarped[idx - SW]) * 0.5;
+        let nx = -gx * rStr;
+        let ny = -gy * rStr;
+        let nz = 1.0;
+        const inv = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+        nx *= inv; ny *= inv; nz *= inv;
+
+        const diffDelta = Math.max(0, nx * Lx + ny * Ly + nz * Lz) - Lz;
+        const ndoth = Math.max(0, nx * Hx + ny * Hy + nz * Hz);
+        const pIdx = idx * 4;
+        let r = px[pIdx], g = px[pIdx + 1], b = px[pIdx + 2];
+
+        if (isWood) {
+          const spec = Math.max(0, Math.pow(ndoth, 18) * (hVal > 0.08 ? 1 : 0) - Math.pow(Hz, 18) * 0.45);
+          const topP = Math.max(0, (hVal - 0.35) / 0.65);
+          r += topP * 24 + diffDelta * 90 + spec * 72;
+          g += topP * 14 + diffDelta * 55 + spec * 48;
+          b += topP * 8 + diffDelta * 33 + spec * 30;
+          const sf = 1 - castShadow * 0.56;
+          r *= sf; g *= sf; b *= sf;
+        } else if (isBlack) {
+          const spec = Math.max(0, Math.pow(ndoth, 24) * (hVal > 0.08 ? 1 : 0) - Math.pow(Hz, 24) * 0.4);
+          const topP = Math.max(0, (hVal - 0.5) / 0.5);
+          const tf = 1 - 0.14 * topP;
+          r = r * tf + diffDelta * 86 + spec * 98;
+          g = g * tf + diffDelta * 92 + spec * 104;
+          b = b * tf + diffDelta * 90 + spec * 101;
+          const sf = 1 - castShadow * 0.54;
+          r *= sf; g *= sf; b *= sf;
+        } else {
+          // Duck-egg, White Jade, Yellow Jade, Warm-Red Jade
+          const spec = Math.max(0, Math.pow(ndoth, 18) * (hVal > 0.08 ? 1 : 0) - Math.pow(Hz, 18) * 0.5);
+          const topP = Math.max(0, (hVal - 0.42) / 0.58);
+          r += topP * 11 + diffDelta * 66 + spec * 54 - castShadow * 48;
+          g += topP * 12 + diffDelta * 68 + spec * 56 - castShadow * 48;
+          b += topP * 10 + diffDelta * 62 + spec * 50 - castShadow * 44;
+        }
+
+        px[pIdx] = Math.max(0, Math.min(255, r));
+        px[pIdx + 1] = Math.max(0, Math.min(255, g));
+        px[pIdx + 2] = Math.max(0, Math.min(255, b));
+      }
+    }
+  } else {
+    // BACK SIDE: Exact 1200x2160 engraving artwork warped with Homography + crisp studio intaglio shading
+    const { canvas: backCan } = await buildBackEngravingCanvas(opts.jiazi, opts.beidou, false);
+    const PW = backCan.width;
+    const PH = backCan.height;
+    const bd = backCan.getContext('2d')!.getImageData(0, 0, PW, PH).data;
+    const backArt = new Float32Array(PW * PH);
+    for (let i = 0; i < PW * PH; i++) backArt[i] = bd[i * 4] / 255.0;
+
+    const Hinv = solveHomography3x3([[0, 0], [PW - 1, 0], [PW - 1, PH - 1], [0, PH - 1]], quadDst);
+    const grooveMap = new Float32Array(SW * SH);
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const denom = Hinv[6] * x + Hinv[7] * y + Hinv[8];
+        const u = (Hinv[0] * x + Hinv[1] * y + Hinv[2]) / denom;
+        const v = (Hinv[3] * x + Hinv[4] * y + Hinv[5]) / denom;
+        if (u >= 0 && u <= PW - 1 && v >= 0 && v <= PH - 1) {
+          const ed = Math.min(Math.min(u, PW - 1 - u), Math.min(v, PH - 1 - v));
+          const pa = Math.max(0, Math.min(1, (ed - 6) / 18));
+          grooveMap[y * SW + x] = sampleBilinear(backArt, PW, PH, u, v) * pa;
+        }
+      }
+    }
+
+    const isBlack = matKey === 'black_jade';
+    const isWood = matKey === 'lightning_wood';
+    const Lx = family === 'black_family' ? -0.65 : -0.62;
+    const Ly = family === 'black_family' ? -0.50 : -0.58;
+    const Lz = family === 'black_family' ? 0.57 : 0.53;
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const idx = y * SW + x;
+        const gVal = grooveMap[idx];
+        const gx = -(grooveMap[idx + 1] - grooveMap[idx - 1]) * 0.5;
+        const gy = -(grooveMap[idx + SW] - grooveMap[idx - SW]) * 0.5;
+        if (gVal < 0.005 && Math.abs(gx) < 0.005 && Math.abs(gy) < 0.005) continue;
+
+        let nx = -gx * 4.0, ny = -gy * 4.0, nz = 1.0;
+        const inv = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+        nx *= inv; ny *= inv; nz *= inv;
+        const diffDelta = Math.max(0, nx * Lx + ny * Ly + nz * Lz) - Lz;
+
+        const pIdx = idx * 4;
+        let r = px[pIdx], g = px[pIdx + 1], b = px[pIdx + 2];
+
+        if (isWood) {
+          const gmix = Math.min(0.80, gVal * 0.74);
+          let tr = 188, tg = 138, tb = 86;
+          if (opts.woodGrooveStyle === 'cinnabar') {
+            tr = 186; tg = 72; tb = 54;
+          } else if (opts.woodGrooveStyle === 'raw_wood') {
+            tr = 132; tg = 82; tb = 52;
+          }
+          r = r * (1 - gmix) + tr * gmix + diffDelta * 62;
+          g = g * (1 - gmix) + tg * gmix + diffDelta * 44;
+          b = b * (1 - gmix) + tb * gmix + diffDelta * 28;
+        } else if (isBlack) {
+          const gmix = Math.min(0.80, gVal * 0.74);
+          r = r * (1 - gmix) + 164 * gmix + diffDelta * 64;
+          g = g * (1 - gmix) + 174 * gmix + diffDelta * 68;
+          b = b * (1 - gmix) + 171 * gmix + diffDelta * 66;
+        } else {
+          const darkAmt = matKey === 'white_jade' ? 44 : 38;
+          r = r - gVal * darkAmt + diffDelta * 68;
+          g = g - gVal * darkAmt + diffDelta * 70;
+          b = b - gVal * (darkAmt - 3) + diffDelta * 64;
+        }
+
+        px[pIdx] = Math.max(0, Math.min(255, r));
+        px[pIdx + 1] = Math.max(0, Math.min(255, g));
+        px[pIdx + 2] = Math.max(0, Math.min(255, b));
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+// ==============================================================================
+// Real-Time 3D PBR Plaque Renderer (Photorealistic Studio Mode + 4 Custom Headpieces)
 // ==============================================================================
 export async function renderPlaqueToCanvas(
   targetCanvas: HTMLCanvasElement,
   opts: RenderOptions
 ): Promise<void> {
+  if (opts.headpieceId === 'T01_cloud') {
+    await renderPhotorealisticStudioPlaque(targetCanvas, opts);
+    return;
+  }
+
   targetCanvas.width = CW;
   targetCanvas.height = CH;
   const ctx = targetCanvas.getContext('2d')!;

@@ -260,17 +260,9 @@ export function analyzeBaziAndChonghe(input: BirthInput): BaziDesignResult {
   };
   const recommendedJade = jadeMap[fav];
 
-  // Map Headpiece according to star virtue, WuXing & gender
-  let recommendedHeadpiece: HeadpieceId = 'T01_cloud';
-  if (fav === '水' && isRedGoatWave) {
-    recommendedHeadpiece = 'T02_taiji_cloud'; // 水火既济 · 太极玄珠云
-  } else if (input.gender === 'female' && (beidouStar.starIndex === 0 || beidouStar.starIndex === 3)) {
-    recommendedHeadpiece = 'T04_baoping'; // 女命贪狼/文曲 · 灵芝宝瓶
-  } else if (beidouStar.starIndex === 4 || beidouStar.starIndex === 5 || beidouStar.starIndex === 6) {
-    recommendedHeadpiece = input.gender === 'male' ? 'T03_chi_dragon' : 'T01_cloud';
-  } else {
-    recommendedHeadpiece = 'T01_cloud';
-  }
+  // Default to T01_cloud (Photorealistic Studio Edition) so every Bazi renders with true macro-photo realism on load;
+  // users can still switch freely among all 5 classical Daoist headpieces.
+  const recommendedHeadpiece: HeadpieceId = 'T01_cloud';
 
   // Cord & bead pairings for Jade & Lightning Wood to complete the Chonghe loop
   const jadeCordId = fav === '金' || fav === '水' ? (isRedGoatWave && yBranch === '未' ? 'cinnabar' : 'chestnut') : 'cinnabar';

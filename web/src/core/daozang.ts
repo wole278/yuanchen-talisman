@@ -189,9 +189,9 @@ export interface HeadpieceSpec {
 export const HEADPIECES: HeadpieceSpec[] = [
   {
     id: 'T01_cloud',
-    name: '如意卷雲牌頭',
-    shortName: '如意卷雲',
-    desc: '道家經典對稱鏤空靈芝卷雲，萬象祥和、百搭端莊',
+    name: '如意卷雲牌頭（棚拍實景）',
+    shortName: '如意卷雲·實景',
+    desc: '真實棚拍微距實物質感 · 道家經典對稱鏤空靈芝卷雲',
     assetPath: 'assets/headpieces/T01_cloud.png',
     cordY: 172,
     innerTop: 282,
